@@ -39,7 +39,6 @@ Built around an AHDI 3.0+ Physical Unit Number (PUN) abstraction (`0..7` = ACSI,
 | `hdacsistacc.s` / `HDACSIST.ACC` | GEM Desk Accessory to mount/unmount ACSI, SCSI, and IDE drives |
 | `hdbench.s` / `HDBENCH.PRG` | Non-destructive RAM & GEMDOS / physical `Rwabs` read speed benchmark |
 | `hdacsist-v1.4-falcon-test.zip` | Ready-to-test Falcon030 / FalconFPGA bundle (`FALCON_BOOT.ST`, 64 MB autoboot `hd0.img`, tools, and `FALCON_TEST_README.TXT`) |
-| `sdextjoy.s` | Original reference driver source |
 | `readme.txt` | Original v1.3.1 ACSI documentation |
 | `COPYING` / `LICENSE` | GNU GPLv3+ license |
 
