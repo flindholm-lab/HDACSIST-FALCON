@@ -68,19 +68,19 @@ vasmm68k_mot -Ftos -m68000 -DENABLE_ACSI=1 -DENABLE_IDE=0 -DENABLE_SCSI=0 -o HDA
 
 ---
 
-## RAM & I/O Benchmarks (Condensed)
+## RAM & GEMDOS I/O Benchmarks (Condensed)
 
-Measured with `HDBENCH.PRG` / `BENCH.PRG` (`200 Hz` `_hz_200`) on **HDACSIST v1.4 (`ACSI+IDE+SCSI`)** in Hatari, alongside expected real-hardware bus ceilings:
+Measured with `HDBENCH.PRG` / `BENCH.PRG` (`512 KB` file write/read in `32 KB` GEMDOS blocks via `200 Hz` `_hz_200`) on **HDACSIST v1.4 (`ACSI+IDE+SCSI`)** in Hatari:
 
 - **Resident ST-RAM**: **~91.6 KB** (`91,387` B static `TEXT+DATA+BSS` + basepage; reduced by `32 KB` on `512 KB` STs) across both `64 MB` and `500 MB` partitions on TOS 1.62 (`1 MB` STe) and TOS 4.04 (`14 MB` Falcon).
 
-| Target (64 MB FAT16) | GEMDOS `512 KB` W / R | Phys `8 MB` (`64 KB`) R / W | Phys `512 KB` (`512 B`) R | Realistic Real-Hardware Ceiling |
-| --- | --- | --- | --- | --- |
-| **TOS 1.62 — ACSI 0** (STe) | `2,768` / `7,314 KB/s` | `136.5` / `136.5 MB/s` *(DMA unthrottled)* | `1,067 KB/s` | ~`0.9–1.3 MB/s` raw (~`0.3–0.95 MB/s` GEMDOS) |
-| **TOS 4.04 — IDE 0 PC-FAT** (`swap=1`) | `2,179` / `3,012 KB/s` | `3,371` / `2,722 KB/s` | `1,652 KB/s` | ~`1.5–2.8 MB/s` raw CF/SD (~`1.2–2.0 MB/s` GEMDOS) |
-| **TOS 4.04 — SCSI 0** (Falcon 5380) | `9,309` / `17,067 KB/s` | `81.9` / `81.9 MB/s` *(DMA unthrottled)* | `648 KB/s` | ~`1.2–1.7 MB/s` raw (~`0.8–1.4 MB/s` GEMDOS) |
+| Target (64 MB FAT16) | Hatari GEMDOS Write | Hatari GEMDOS Read | Realistic Real-Hardware GEMDOS |
+| --- | ---: | ---: | --- |
+| **TOS 1.62 — ACSI 0** (STe) | `2,768 KB/s` | `7,314 KB/s` | ~`300–950 KB/s` |
+| **TOS 4.04 — IDE 0 PC-FAT** (`swap=1`) | `2,179 KB/s` | `3,012 KB/s` | ~`1,200–2,000 KB/s` (CF/SD) |
+| **TOS 4.04 — SCSI 0** (Falcon 5380) | `9,309 KB/s` | `17,067 KB/s` | ~`800–1,400 KB/s` |
 
-- **Note on Hatari vs. Real Hardware**: Hatari completes ACSI and Falcon NCR 5380 DMA bursts instantaneously in host RAM without bus handshake or SD/HDD latency, whereas Falcon IDE executes real 16 MHz 68030 PIO word loops. On a stock Falcon030, IDE PIO is typically faster than the 8-bit NCR 5380 SCSI port.
+- **Hatari vs. Real Hardware**: Hatari completes ACSI and Falcon NCR 5380 DMA transfers instantaneously in host RAM without bus handshake or media latency, whereas Falcon IDE runs 16 MHz 68030 PIO word loops. On a stock Falcon030, IDE PIO is typically faster than the 8-bit NCR 5380 SCSI port.
 
 ---
 
