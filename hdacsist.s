@@ -398,6 +398,7 @@ InitDriverCommon:
 
 	; Hook BIOS vectors immediately so ACC/PRG can locate driver
 	bsr	HookupXbiosVectors
+	bsr	InstallXhdiCookie
 
 	; Mount card at boot
 	move.b	#1,boot_verbose
@@ -870,10 +871,14 @@ SD_Mount:
 	clr.l	ext_base_lba
 	lea	mbr_partition_offset(a1),a1
 	lea	cur_first_sector,a2
+	lea	cur_part_sectors,a3
+	lea	cur_part_type,a4
 	moveq	#0,d2			; valid primary partition count in MBR
 	moveq	#mbr_n_partitions-1,d1
 .checkPartition:
 	clr.l	(a2)
+	clr.l	(a3)
+	clr.b	(a4)
 	bsr	.check_part_entry
 	tst.l	d0
 	beq.s	.partfail
@@ -883,6 +888,8 @@ SD_Mount:
 	beq.s	.found_ext
 
 	move.l	d0,(a2)
+	move.l	tmp_part_sectors,(a3)
+	move.b	d3,(a4)
 	addq.w	#1,d2
 	bra.s	.partfail
 
@@ -893,6 +900,8 @@ SD_Mount:
 
 .partfail:
 	addq.l	#4,a2
+	addq.l	#4,a3
+	addq.l	#1,a4
 	lea	mbr_partition_next(a1),a1
 	dbra	d1,.checkPartition
 
@@ -910,15 +919,23 @@ SD_Mount:
 
 .mount_primaries:
 	lea	cur_first_sector,a3
-	moveq	#mbr_n_partitions-1,d5
+	moveq	#0,d5			; primary slot index 0..3
 .readBPBs:
 	cmpi.w	#MAX_MOUNTED_PARTS,d6
 	bhs	.scan_ret
 	move.l	(a3)+,d7
 	beq.s	.nextPart
+	move.w	d5,d0
+	lsl.w	#2,d0
+	lea	cur_part_sectors,a0
+	move.l	0(a0,d0.w),tmp_part_sectors
+	lea	cur_part_type,a0
+	move.b	0(a0,d5.w),tmp_part_type
 	bsr	.try_mount_lba
 .nextPart:
-	dbra	d5,.readBPBs
+	addq.w	#1,d5
+	cmpi.w	#mbr_n_partitions,d5
+	blo.s	.readBPBs
 
 .scan_extended:
 	move.l	ext_base_lba,d0
@@ -970,6 +987,7 @@ SD_Mount:
 	beq.s	.ebr_next
 	add.l	cur_ebr_lba,d0
 	bcs.s	.ebr_next		; overflow guard
+	move.b	d3,tmp_part_type
 	move.l	d0,d7
 	bsr.s	.try_mount_lba
 
@@ -982,19 +1000,23 @@ SD_Mount:
 .tgt_superfloppy:
 	cmpi.w	#MAX_MOUNTED_PARTS,d6
 	bhs.s	.scan_ret
+	clr.l	tmp_part_sectors
+	move.b	#$06,tmp_part_type
 	moveq	#0,d7
-	bsr.s	.record_bpb_in_data
+	bsr	.record_bpb_in_data
 .scan_ret:
 	rts
 
 ; Helper local to .scan_one_target:
 ; Validate 16-byte MBR/EBR partition entry at a1.
-; Returns d0.l = relative start LBA (0 if invalid/empty), d3.b = partition type. Clobbers a0.
+; Returns d0.l = relative start LBA (0 if invalid/empty), d3.b = partition type,
+; and saves partition sector count in tmp_part_sectors. Clobbers a0.
 .check_part_entry:
 	lea	mbr_totalSectors_l(a1),a0
 	bsr	LE_2_BE_L
 	cmpi.l	#100,d0
 	blo.s	.cpe_bad
+	move.l	d0,tmp_part_sectors
 	move.b	mbr_boot_type_b(a1),d0
 	andi.b	#$7F,d0
 	bne.s	.cpe_bad
@@ -1008,17 +1030,35 @@ SD_Mount:
 	rts
 
 ; Helper local to .scan_one_target:
-; Read boot sector at d7.l into data and mount if valid FAT12/FAT16 BPB.
+; Read boot sector at d7.l into data and mount if valid FAT12/FAT16/FAT32 or Linux ($83).
 ; Preserves d4/d5/a3; updates d6 on mount.
 .try_mount_lba:
+	cmpi.b	#$83,tmp_part_type	; Linux ext2/3/4 (LNX) -> register for XHDI/MiNT
+	beq.s	.mount_linux_part
 	move.l	d7,d0
 	moveq	#1,d1
 	lea	data,a0
 	bsr	SD_ReadData
 	tst.l	d0
 	beq.s	.record_bpb_in_data
-	bsr.s	.print_unit_msg_rderr
+	bsr	.print_unit_msg_rderr
 	rts
+.mount_linux_part:
+	lea	MsgLinux,a0
+	bsr	.print_unit_msg
+	move.w	d6,d0
+	mulu.w	#bpb_size_b,d0
+	lea	tos_bpb,a4
+	adda.w	d0,a4
+	movea.l	a4,a0
+	moveq	#bpb_size-1,d0
+.clr_lnx_bpb:
+	clr.w	(a0)+
+	dbra	d0,.clr_lnx_bpb
+	move.w	#512,(a4)		; recsiz = 512 for UpdatePunInfo
+	lea	part_is_fat32,a0
+	move.b	#1,0(a0,d6.w)		; non-TOS partition (hdv_bpb returns 0)
+	bra.s	.tml_commit
 .record_bpb_in_data:
 	bsr.s	.print_unit_prefix
 	move.w	d6,d0
@@ -1028,14 +1068,19 @@ SD_Mount:
 	bsr	CheckBPB
 	tst.b	d0
 	beq.s	.tml_done
+.tml_commit:
 	move.w	d6,d0
 	lsl.w	#2,d0
 	lea	sd_first_sector,a0
 	move.l	d7,0(a0,d0.w)
+	lea	part_num_sectors,a0
+	move.l	tmp_part_sectors,0(a0,d0.w)
 	lea	sd_good_partition,a0
 	move.b	#1,0(a0,d6.w)
 	lea	part_pun_id,a0
 	move.b	cur_pun,0(a0,d6.w)
+	lea	part_mbr_type,a0
+	move.b	tmp_part_type,0(a0,d6.w)
 	addq.w	#1,d6
 .tml_done:
 	rts
@@ -3971,7 +4016,8 @@ hdv_bpb:
 	move.l	a1,d0
 	rts
 .bpb_fat32:
-	moveq	#0,d0			; No native TOS BPB without FAT32.PRG
+	clr.b	(a2)			; Acknowledge media change even on non-TOS (FAT32/LNX)
+	moveq	#0,d0			; No native TOS BPB without FAT32.PRG/EXT2.XFS
 	rts
 	even
 old_hdv_bpb_vec:
@@ -4406,6 +4452,405 @@ UpdatePunInfo:
 	rts
 
 ;========================================>
+; XHDI 1.30 Cookie & Handler (FreeMiNT / MagiC / EXT2 / NEWFATFS support)
+;========================================>
+
+XHDI_COOKIE	equ	$58484449	; 'XHDI'
+XHDI_MAGIC	equ	$27011992	; Mandatory longword at -4(XHDI_Entry)
+XHDI_VERSION	equ	$0130		; XHDI 1.30
+P_COOKIES	equ	$05A0
+
+;----------------------------------------
+; InstallXhdiCookie: Install ('XHDI', #XHDI_Entry) into _p_cookies ($5A0.w).
+; Preserves all registers. Supervisor mode required.
+;----------------------------------------
+InstallXhdiCookie:
+	movem.l	d0-d2/a0-a1,-(a7)
+	movea.l	P_COOKIES.w,a0
+	cmpa.w	#0,a0
+	bne.s	.scan_jar
+	; TOS 1.00/1.02 with no cookie jar: install resident 8-slot fallback jar
+	lea	xhdi_cookie_jar,a0
+	move.l	#XHDI_COOKIE,(a0)
+	move.l	#XHDI_Entry,4(a0)
+	clr.l	8(a0)
+	move.l	#8,12(a0)
+	move.l	a0,P_COOKIES.w
+	bra.s	.ck_done
+.scan_jar:
+	moveq	#0,d1			; used slot count (excluding terminator)
+.ck_loop:
+	move.l	(a0),d0
+	beq.s	.ck_end
+	cmpi.l	#XHDI_COOKIE,d0
+	beq.s	.ck_replace
+	addq.l	#1,d1
+	addq.l	#8,a0
+	bra.s	.ck_loop
+.ck_replace:
+	move.l	#XHDI_Entry,4(a0)
+	bra.s	.ck_done
+.ck_end:
+	move.l	4(a0),d2		; total jar capacity (in entries)
+	addq.l	#2,d1			; need used + new + terminator <= capacity
+	cmp.l	d2,d1
+	bhi.s	.ck_done		; jar full: skip safely
+	move.l	#XHDI_COOKIE,(a0)
+	move.l	#XHDI_Entry,4(a0)
+	clr.l	8(a0)
+	move.l	d2,12(a0)
+.ck_done:
+	movem.l	(a7)+,d0-d2/a0-a1
+	rts
+
+;----------------------------------------
+; XHDI_Entry: CDECL dispatcher for XHDI 1.30.
+; Stack at entry: (sp)=retaddr, 4(sp)=opcode.w, 6(sp)..=args.
+; Preserves d1-d7/a0-a6; returns result in d0.l.
+;----------------------------------------
+	even
+	dc.l	XHDI_MAGIC		; -4(XHDI_Entry): mandatory XHDI magic
+XHDI_Entry:
+	movem.l	d1-d7/a0-a6,-(a7)	; 14 regs = 56 bytes
+	lea	60(a7),a5		; a5 -> opcode.w, 2(a5) -> first arg
+	moveq	#0,d0
+	move.w	(a5),d0
+	cmpi.w	#19,d0
+	bhi.s	.xh_einvfn
+	add.w	d0,d0
+	move.w	.xh_jtbl(pc,d0.w),d0
+	jmp	.xh_jtbl(pc,d0.w)
+
+.xh_jtbl:
+	dc.w	.xh_getversion-.xh_jtbl		; 0:  XHGetVersion
+	dc.w	.xh_inqtarget-.xh_jtbl		; 1:  XHInqTarget
+	dc.w	.xh_ok-.xh_jtbl			; 2:  XHReserve
+	dc.w	.xh_ok-.xh_jtbl			; 3:  XHLock
+	dc.w	.xh_ok-.xh_jtbl			; 4:  XHStop
+	dc.w	.xh_einvfn-.xh_jtbl		; 5:  XHEject
+	dc.w	.xh_drvmap-.xh_jtbl		; 6:  XHDrvMap
+	dc.w	.xh_inqdev-.xh_jtbl		; 7:  XHInqDev
+	dc.w	.xh_inqdriver-.xh_jtbl		; 8:  XHInqDriver
+	dc.w	.xh_einvfn-.xh_jtbl		; 9:  XHNewCookie
+	dc.w	.xh_readwrite-.xh_jtbl		; 10: XHReadWrite
+	dc.w	.xh_inqtarget2-.xh_jtbl		; 11: XHInqTarget2
+	dc.w	.xh_inqdev2-.xh_jtbl		; 12: XHInqDev2
+	dc.w	.xh_einvfn-.xh_jtbl		; 13: XHDriverSpecial
+	dc.w	.xh_getcapacity-.xh_jtbl	; 14: XHGetCapacity
+	dc.w	.xh_ok-.xh_jtbl			; 15: XHMediumChanged (0 = unchanged)
+	dc.w	.xh_einvfn-.xh_jtbl		; 16: XHMiNTInfo
+	dc.w	.xh_doslimits-.xh_jtbl		; 17: XHDOSLimits
+	dc.w	.xh_einvfn-.xh_jtbl		; 18: XHLastAccess
+	dc.w	.xh_einvfn-.xh_jtbl		; 19: XHReaccess
+
+.xh_ok:
+	moveq	#0,d0
+.xh_ret:
+	movem.l	(a7)+,d1-d7/a0-a6
+	rts
+.xh_einvfn:
+	moveq	#-32,d0			; EINVFN
+	bra.s	.xh_ret
+.xh_eundev:
+	moveq	#-15,d0			; EUNDEV
+	bra.s	.xh_ret
+.xh_edrive:
+	moveq	#-46,d0			; EDRIVE
+	bra.s	.xh_ret
+
+; 0: XHGetVersion() -> $0130
+.xh_getversion:
+	move.l	#XHDI_VERSION,d0
+	bra.s	.xh_ret
+
+; Validate major/minor at 2(a5)/4(a5): returns d1.w = major if valid, else pops to .xh_eundev
+.xh_check_unit:
+	tst.w	4(a5)			; minor must be 0
+	bne.s	.xh_cu_bad
+	move.w	2(a5),d1		; major
+	cmpi.w	#17,d1
+	bhi.s	.xh_cu_bad
+	move.l	pun_device_mask,d0
+	btst.l	d1,d0
+	beq.s	.xh_cu_bad
+	rts
+.xh_cu_bad:
+	addq.l	#4,a7			; drop return address
+	bra.s	.xh_eundev
+
+; 1: XHInqTarget(major, minor, *blocksize, *flags, *product_name)
+.xh_inqtarget:
+	moveq	#33,d3			; max product_name length (incl. NUL)
+	bra.s	.xh_inqtarget_common
+; 11: XHInqTarget2(major, minor, *blocksize, *flags, *product_name, stringlen)
+.xh_inqtarget2:
+	move.w	18(a5),d3
+.xh_inqtarget_common:
+	bsr.s	.xh_check_unit		; d1.w = major (0..17)
+	movea.l	6(a5),a0		; *blocksize
+	cmpa.w	#0,a0
+	beq.s	.xh_it_no_bs
+	move.l	#512,(a0)
+.xh_it_no_bs:
+	movea.l	10(a5),a0		; *device_flags
+	cmpa.w	#0,a0
+	beq.s	.xh_it_no_fl
+	clr.l	(a0)
+.xh_it_no_fl:
+	movea.l	14(a5),a0		; *product_name
+	cmpa.w	#0,a0
+	beq.s	.xh_ok
+	tst.w	d3
+	beq.s	.xh_ok
+	lea	XhProdIDE(pc),a1
+	cmpi.w	#16,d1
+	bhs.s	.xh_it_copy
+	lea	XhProdSCSI(pc),a1
+	cmpi.w	#8,d1
+	bhs.s	.xh_it_copy
+	lea	XhProdACSI(pc),a1
+.xh_it_copy:
+	bsr	.xh_strncpy
+	bra	.xh_ok
+
+; 6: XHDrvMap() -> 32-bit bitmask of BIOS drives managed by HDACSIST
+.xh_drvmap:
+	moveq	#0,d0
+	lea	sd_drive,a0
+	moveq	#MAX_MOUNTED_PARTS-1,d2
+.xh_dm_lp:
+	move.w	(a0)+,d1
+	bmi.s	.xh_dm_nx
+	cmpi.w	#32,d1
+	bhs.s	.xh_dm_nx
+	bset.l	d1,d0
+.xh_dm_nx:
+	dbra	d2,.xh_dm_lp
+	bra	.xh_ret
+
+; Find mounted slot for bios_device at 2(a5). Returns d2.w = slot (0..13), else jumps to .xh_edrive
+.xh_find_slot:
+	move.w	2(a5),d1		; bios_device
+	lea	sd_drive,a0
+	moveq	#0,d2
+.xh_fs_lp:
+	cmp.w	(a0)+,d1
+	beq.s	.xh_fs_ok
+	addq.w	#1,d2
+	cmpi.w	#MAX_MOUNTED_PARTS,d2
+	blo.s	.xh_fs_lp
+	addq.l	#4,a7
+	bra	.xh_edrive
+.xh_fs_ok:
+	rts
+
+; 7: XHInqDev(bios_dev, *major, *minor, *start_sector, *bpb)
+.xh_inqdev:
+	moveq	#0,d4			; flag: XHInqDev (not Dev2)
+	bra.s	.xh_inqdev_common
+; 12: XHInqDev2(bios_dev, *major, *minor, *start_sector, *bpb, *blocks, *partid)
+.xh_inqdev2:
+	moveq	#1,d4			; flag: XHInqDev2
+.xh_inqdev_common:
+	bsr.s	.xh_find_slot		; d2.w = slot index
+	movea.l	4(a5),a0		; *major
+	cmpa.w	#0,a0
+	beq.s	.xh_id_no_maj
+	lea	part_pun_id,a1
+	moveq	#0,d0
+	move.b	0(a1,d2.w),d0
+	move.w	d0,(a0)
+.xh_id_no_maj:
+	movea.l	8(a5),a0		; *minor
+	cmpa.w	#0,a0
+	beq.s	.xh_id_no_min
+	clr.w	(a0)
+.xh_id_no_min:
+	move.w	d2,d3
+	lsl.w	#2,d3			; d3 = slot * 4
+	movea.l	12(a5),a0		; *start_sector
+	cmpa.w	#0,a0
+	beq.s	.xh_id_no_st
+	lea	sd_first_sector,a1
+	move.l	0(a1,d3.w),(a0)
+.xh_id_no_st:
+	movea.l	16(a5),a0		; *bpb
+	cmpa.w	#0,a0
+	beq.s	.xh_id_no_bpb
+	lea	part_is_fat32,a1
+	tst.b	0(a1,d2.w)
+	bne.s	.xh_id_zero_bpb
+	move.w	d2,d0
+	mulu.w	#bpb_size_b,d0
+	lea	tos_bpb,a1
+	adda.w	d0,a1
+	moveq	#bpb_size-1,d0
+.xh_id_cpbpb:
+	move.w	(a1)+,(a0)+
+	dbra	d0,.xh_id_cpbpb
+	bra.s	.xh_id_no_bpb
+.xh_id_zero_bpb:
+	moveq	#bpb_size-1,d0
+.xh_id_zrbpb:
+	clr.w	(a0)+
+	dbra	d0,.xh_id_zrbpb
+.xh_id_no_bpb:
+	tst.w	d4
+	beq	.xh_ok
+	; XHInqDev2 extra outputs: 20(a5) = *blocks, 24(a5) = *partid
+	movea.l	20(a5),a0		; *blocks
+	cmpa.w	#0,a0
+	beq.s	.xh_id_no_blk
+	lea	part_num_sectors,a1
+	move.l	0(a1,d3.w),(a0)
+.xh_id_no_blk:
+	movea.l	24(a5),a0		; *partid (3 bytes, NOT NUL-terminated)
+	cmpa.w	#0,a0
+	beq	.xh_ok
+	lea	part_mbr_type,a1
+	move.b	0(a1,d2.w),d0
+	cmpi.b	#$83,d0
+	beq.s	.xh_id_lnx
+	clr.b	(a0)+			; Official XHDI DOS MBR ID: 0, 'D', ptype
+	move.b	#'D',(a0)+
+	move.b	d0,(a0)
+	bra	.xh_ok
+.xh_id_lnx:
+	move.b	#'L',(a0)+
+	move.b	#'N',(a0)+
+	move.b	#'X',(a0)
+	bra	.xh_ok
+
+; 8: XHInqDriver(bios_dev, *name, *version, *company, *ahdi_version, *maxIPL)
+.xh_inqdriver:
+	bsr	.xh_find_slot
+	movea.l	4(a5),a0		; *name (max 17)
+	cmpa.w	#0,a0
+	beq.s	.xh_idr_v
+	lea	XhDrvName(pc),a1
+	moveq	#17,d3
+	bsr.s	.xh_strncpy
+.xh_idr_v:
+	movea.l	8(a5),a0		; *version (max 7)
+	cmpa.w	#0,a0
+	beq.s	.xh_idr_c
+	lea	XhDrvVer(pc),a1
+	moveq	#7,d3
+	bsr.s	.xh_strncpy
+.xh_idr_c:
+	movea.l	12(a5),a0		; *company (max 17)
+	cmpa.w	#0,a0
+	beq.s	.xh_idr_a
+	lea	XhDrvName(pc),a1
+	moveq	#17,d3
+	bsr.s	.xh_strncpy
+.xh_idr_a:
+	movea.l	16(a5),a0		; *ahdi_version
+	cmpa.w	#0,a0
+	beq.s	.xh_idr_i
+	move.w	#$0300,(a0)
+.xh_idr_i:
+	movea.l	20(a5),a0		; *maxIPL
+	cmpa.w	#0,a0
+	beq	.xh_ok
+	move.w	#5,(a0)
+	bra	.xh_ok
+
+; Copy NUL-terminated string from a1 to a0, max d3.w bytes (including NUL). Clobbers d0/d3/a0/a1.
+.xh_strncpy:
+	subq.w	#1,d3
+	ble.s	.xh_sc_end
+.xh_sc_lp:
+	move.b	(a1)+,d0
+	beq.s	.xh_sc_end
+	move.b	d0,(a0)+
+	subq.w	#1,d3
+	bne.s	.xh_sc_lp
+.xh_sc_end:
+	clr.b	(a0)
+	rts
+
+; 10: XHReadWrite(major, minor, rwflag, recno, count, buf)
+.xh_readwrite:
+	bsr	.xh_check_unit		; d1.w = major
+	move.w	12(a5),d2		; count
+	beq	.xh_ok
+	move.b	cur_pun,-(a7)
+	move.b	d1,cur_pun
+	move.l	8(a5),d0		; recno (LBA)
+	move.w	d2,d1			; count
+	movea.l	14(a5),a0		; buf
+	btst.b	#0,7(a5)		; rwflag bit 0: 0=read, 1=write
+	bne.s	.xh_rw_wr
+	bsr	SD_ReadData
+	move.b	(a7)+,cur_pun
+	tst.l	d0
+	beq	.xh_ok
+	moveq	#-11,d0			; EREADF
+	bra	.xh_ret
+.xh_rw_wr:
+	bsr	SD_WriteData
+	move.b	(a7)+,cur_pun
+	tst.l	d0
+	beq	.xh_ok
+	moveq	#-10,d0			; EWRITF
+	bra	.xh_ret
+
+; 14: XHGetCapacity(major, minor, *blocks, *blocksize)
+.xh_getcapacity:
+	bsr	.xh_check_unit		; d1.w = major
+	move.b	cur_pun,-(a7)
+	move.b	d1,cur_pun
+	bsr	SD_ReadCapacity		; d0.l = total 512-byte sectors (0 on error)
+	move.b	(a7)+,cur_pun
+	tst.l	d0
+	beq	.xh_eundev
+	movea.l	6(a5),a0		; *blocks
+	cmpa.w	#0,a0
+	beq.s	.xh_gc_bs
+	move.l	d0,(a0)
+.xh_gc_bs:
+	movea.l	10(a5),a0		; *blocksize
+	cmpa.w	#0,a0
+	beq	.xh_ok
+	move.l	#512,(a0)
+	bra	.xh_ok
+
+; 17: XHDOSLimits(which, limit)
+.xh_doslimits:
+	tst.l	4(a5)			; limit != 0 -> setting limits not supported
+	bne	.xh_einvfn
+	move.w	2(a5),d1		; which
+	cmpi.w	#14,d1
+	bhi	.xh_einvfn
+	lsl.w	#2,d1
+	move.l	.xh_dl_tbl(pc,d1.w),d0
+	bra	.xh_ret
+.xh_dl_tbl:
+	dc.l	16384			; 0:  XH_DL_SECSIZ
+	dc.l	1			; 1:  XH_DL_MINFAT
+	dc.l	2			; 2:  XH_DL_MAXFAT
+	dc.l	1			; 3:  XH_DL_MINSPC
+	dc.l	64			; 4:  XH_DL_MAXSPC
+	dc.l	32767			; 5:  XH_DL_CLUSTS
+	dc.l	$7FFFFFFF		; 6:  XH_DL_MAXSEC
+	dc.l	16			; 7:  XH_DL_DRIVES
+	dc.l	32768			; 8:  XH_DL_CLSIZB
+	dc.l	512			; 9:  XH_DL_RDLEN
+	dc.l	-32			; 10: reserved
+	dc.l	-32			; 11: reserved
+	dc.l	4084			; 12: XH_DL_CLUSTS12
+	dc.l	$0FFFFFF6		; 13: XH_DL_CLUSTS32
+	dc.l	1			; 14: XH_DL_BFLAGS
+
+XhDrvName:	dc.b	"HDACSIST",0
+XhDrvVer:	dc.b	"1.4.1",0
+XhProdACSI:	dc.b	"HDACSIST ACSI Disk",0
+XhProdSCSI:	dc.b	"HDACSIST SCSI Disk",0
+XhProdIDE:	dc.b	"HDACSIST IDE Disk",0
+	even
+
+;========================================>
 ; Utils
 
 PrintMsg:
@@ -4482,7 +4927,7 @@ MsgInit:
 	dc.b	$0D,$0A,$1B,$71
 	dc.b	"MBR + FAT12/16/32 TOS Driver",$0D,$0A
 	IFNE	ENABLE_ACSI+ENABLE_IDE+ENABLE_SCSI
-	dc.b	"Driver v1.4 ("
+	dc.b	"Driver v1.4.1 ("
 	IFNE	ENABLE_ACSI
 	dc.b	"ACSI"
 	IFNE	ENABLE_IDE+ENABLE_SCSI
@@ -4498,9 +4943,9 @@ MsgInit:
 	IFNE	ENABLE_SCSI
 	dc.b	"SCSI"
 	ENDC
-	dc.b	")",$0D,$0A
+	dc.b	"+XHDI)",$0D,$0A
 	ELSE
-	dc.b	"Driver v1.4",$0D,$0A
+	dc.b	"Driver v1.4.1 (XHDI)",$0D,$0A
 	ENDC
 	dc.b	"Disk Init...",$0D,$0A,0
 
@@ -4518,6 +4963,7 @@ MsgNoDisk:	dc.b	"No disk found",$0D,$0A,0
 MsgNotReady:	dc.b	"Drive not ready",$0D,$0A,0
 MsgNoParts:	dc.b	"No valid partitions",$0D,$0A,0
 MsgF32:		dc.b	"FAT32",$0D,$0A,0
+MsgLinux:	dc.b	"Linux (LNX)",$0D,$0A,0
 MsgNotF16:	dc.b	"Error: Not "
 MsgF16:		dc.b	"FAT16",$0D,$0A,0
 MsgF12:		dc.b	"FAT12",$0D,$0A,0
@@ -4533,7 +4979,10 @@ GlobalProgramSize:	ds.l	1
 sstack:			ds.l	1
 sd_drive:		ds.w	MAX_MOUNTED_PARTS
 sd_first_sector:	ds.l	MAX_MOUNTED_PARTS
+part_num_sectors:	ds.l	MAX_MOUNTED_PARTS
 cur_first_sector:	ds.l	mbr_n_partitions
+cur_part_sectors:	ds.l	mbr_n_partitions
+tmp_part_sectors:	ds.l	1
 ext_base_lba:		ds.l	1
 cur_ebr_lba:		ds.l	1
 next_ebr_lba:		ds.l	1
@@ -4545,6 +4994,11 @@ sd_good_partition:	ds.b	MAX_MOUNTED_PARTS
 sd_mediach_flag:	ds.b	MAX_MOUNTED_PARTS
 part_pun_id:		ds.b	MAX_MOUNTED_PARTS
 part_is_fat32:		ds.b	MAX_MOUNTED_PARTS
+part_mbr_type:		ds.b	MAX_MOUNTED_PARTS
+cur_part_type:		ds.b	mbr_n_partitions
+tmp_part_type:		ds.b	1
+	even
+xhdi_cookie_jar:	ds.l	16		; Fallback 8-entry jar for TOS 1.00/1.02
 	IFNE	ENABLE_IDE
 ide_byteswap:		ds.b	2		; 1 = byte-swap 16-bit PIO words [Master, Slave]
 	ENDC
